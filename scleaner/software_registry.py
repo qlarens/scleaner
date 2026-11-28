@@ -67,9 +67,15 @@ def identity(value):
     return "".join(c for c in str(value).casefold() if c.isalnum())
 
 
-def name_matches(first, second):
-    """Match complete names/tokens and version suffixes, never arbitrary substrings."""
-    a, b = identity(first), identity(second)
+def name_key(value):
+    """Precomputed form of a name for `keys_match`."""
+    text = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", str(value))
+    text = re.sub(r"([A-Za-z])([0-9])", r"\1 \2", text)
+    return identity(value), tuple(re.findall(r"[^\W_]+", text.casefold()))
+
+
+def keys_match(first, second):
+    a, b = first[0], second[0]
     if not a or not b:
         return False
     if a == b:
@@ -79,14 +85,13 @@ def name_matches(first, second):
         return False
     if long.startswith(short) and long[len(short):len(short) + 1].isdigit():
         return True
-
-    def tokens(value):
-        value = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", str(value))
-        value = re.sub(r"([A-Za-z])([0-9])", r"\1 \2", value)
-        return re.findall(r"[^\W_]+", value.casefold())
-
-    small, big = sorted((tokens(first), tokens(second)), key=len)
+    small, big = sorted((first[1], second[1]), key=len)
     return bool(small) and any(big[i:i + len(small)] == small for i in range(len(big) - len(small) + 1))
+
+
+def name_matches(first, second):
+    """Match complete names/tokens and version suffixes, never arbitrary substrings."""
+    return keys_match(name_key(first), name_key(second))
 
 
 def protected_values(values):

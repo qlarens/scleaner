@@ -13,6 +13,7 @@ from unittest.mock import patch
 
 from scleaner.catalog import Catalog, DEFAULT_CATEGORIES
 from scleaner.engine import Engine
+from scleaner.leftovers import Inventory
 from scleaner.models import Finding, size_text
 from scleaner.safety import fingerprint, within
 from scleaner.storage import Storage
@@ -342,6 +343,132 @@ class EngineTest(unittest.TestCase):
         self.storage.root = self.local / "Temp" / "SCleaner"
         self.file("Temp/SCleaner/history/saved.json")
         self.assertEqual(self.scan(["temp"]).findings, [])
+
+    def old_tree(self, folder):
+        stamp = time.time() - 3 * 86400
+        for path in [*folder.rglob("*"), folder]:
+            os.utime(path, (stamp, stamp))
+
+    def orphan(self, name="OldEditor", files=("settings.cfg", "cache/data.bin")):
+        folder = self.roaming / name
+        for relative in files:
+            (folder / relative).parent.mkdir(parents=True, exist_ok=True)
+            (folder / relative).write_bytes(b"leftover")
+        self.old_tree(folder)
+        return folder
+
+    def test_removed_program_folder_requires_confirmation_and_is_deleted_completely(self):
+        folder = self.orphan()
+        self.engine.inventory_provider = lambda cancel: Inventory(["Visual Studio Code"])
+        result = self.scan(["orphans"])
+        self.assertEqual([Path(f.path) for f in result.findings], [folder])
+        item = result.findings[0]
+        self.assertTrue(item.needs_review)
+        self.assertFalse(item.selected)
+        self.assertEqual(item.size, 16)
+        item.selected = True
+        self.assertEqual(self.engine.clean([item], self.settings).skipped, 1)
+        self.assertTrue((folder / "cache/data.bin").exists())
+        clean = self.engine.clean([item], self.settings, confirmed_registry_ids=[item.id])
+        self.assertEqual((clean.removed, clean.freed, clean.skipped), (1, 16, 0))
+        self.assertFalse(folder.exists())
+        self.assertTrue(self.roaming.is_dir())
+
+    def test_installed_unsafe_or_recent_folders_are_not_offered(self):
+        for name, files in [("Installed Tool", ["a.cfg"]), ("OwnedData", ["a.cfg"]), ("WithProgram", ["bin/tool.exe"]),
+                            ("Wallet", ["wallet.dat"]), ("Microsoft", ["a.cfg"]), ("pnpm-cache", ["a.cfg"]), ("Leftover", ["a.cfg"])]:
+            self.orphan(name, files)
+        recent = self.orphan("Recent", ["a.cfg"])
+        (recent / "new.log").write_bytes(b"now")
+        self.engine.inventory_provider = lambda cancel: Inventory(["Installed Tool 3"], [str(self.roaming / "OwnedData" / "sub")])
+        result = self.scan(["orphans"])
+        self.assertEqual([Path(f.path).name for f in result.findings], ["Leftover"])
+        for name in ("WithProgram", "Wallet", "Recent"):
+            self.assertTrue(any(name in note for note in result.notes), name)
+        self.engine.inventory_provider = lambda cancel: None
+        result = self.scan(["orphans"])
+        self.assertEqual(result.findings, [])
+        self.assertTrue(any("пропущена" in note for note in result.notes))
+
+    def test_folder_changed_after_scan_or_reinstalled_is_kept(self):
+        folder = self.orphan()
+        self.engine.inventory_provider = lambda cancel: Inventory()
+        item = self.scan(["orphans"]).findings[0]
+        item.selected = True
+        (folder / "new.txt").write_bytes(b"x")
+        self.old_tree(folder)
+        self.assertEqual(self.engine.clean([item], self.settings, confirmed_registry_ids=[item.id]).skipped, 1)
+        (folder / "new.txt").unlink()
+        self.old_tree(folder)
+        self.engine.inventory_provider = lambda cancel: Inventory(["OldEditor"])
+        self.assertEqual(self.engine.clean([item], self.settings, confirmed_registry_ids=[item.id]).skipped, 1)
+        self.assertTrue((folder / "settings.cfg").exists())
+
+    @unittest.skipUnless(os.name == "nt", "Windows junction test")
+    def test_junction_inside_removed_program_folder_protects_its_target(self):
+        precious = self.file("Documents/precious.txt")
+        folder = self.orphan()
+        self.engine.inventory_provider = lambda cancel: Inventory()
+        item = self.scan(["orphans"]).findings[0]
+        item.selected = True
+        junction = folder / "cache" / "link"
+        result = subprocess.run(["cmd.exe", "/c", "mklink", "/J", str(junction), str(precious.parent)], capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        try:
+            self.assertEqual(self.engine.clean([item], self.settings, confirmed_registry_ids=[item.id]).skipped, 1)
+            self.assertTrue(precious.exists())
+        finally:
+            junction.rmdir()  # Removes the junction only.
+
+    def test_embedded_browser_caches_are_discovered_without_touching_app_data(self):
+        cache = self.file("../Roaming/NewChat/Cache/Cache_Data/f_000001")
+        code = self.file("../Roaming/NewChat/Code Cache/js/index")
+        state = self.file("../Roaming/NewChat/Local Storage/leveldb/000003.log")
+        result = self.scan(["apps"])
+        self.assertEqual({Path(f.path).resolve() for f in result.findings}, {cache.resolve(), code.resolve()})
+        self.assertTrue(all("newchat.exe" in f.processes for f in result.findings))
+        self.engine.process_provider = lambda: {"newchat.exe"}
+        self.assertEqual(self.scan(["apps"]).findings, [])
+        self.assertTrue(state.exists())
+
+    def test_squirrel_update_packages_are_offered_unselected(self):
+        self.file("Chatty/Update.exe")
+        package = self.file("Chatty/packages/Chatty-1.0.0-full.nupkg")
+        self.file("Chatty/packages/RELEASES")
+        result = self.scan(["apps"])
+        self.assertEqual([Path(f.path) for f in result.findings], [package])
+        self.assertFalse(result.findings[0].selected)
+
+    def test_environment_temp_must_stay_inside_the_profile(self):
+        outside = self.file("../Elsewhere/old.tmp")
+        inside = self.file("../Profile/Temp2/old.tmp")
+        for temp, expected in ((outside.parent, []), (inside.parent, [inside.resolve()])):
+            self.engine.catalog = Catalog({**self.catalog.env, "USERPROFILE": str(self.root / "Profile"), "TEMP": str(temp)})
+            self.assertEqual([Path(f.path).resolve() for f in self.scan(["temp"]).findings], expected)
+
+    @unittest.skipUnless(os.name == "nt", "Windows junction test")
+    def test_data_folder_junction_is_refused(self):
+        target = self.root / "Elsewhere"
+        target.mkdir()
+        self.storage.root.mkdir()
+        junction = self.storage.root / "history"
+        result = subprocess.run(["cmd.exe", "/c", "mklink", "/J", str(junction), str(target)], capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        try:
+            with self.assertRaises(OSError):
+                self.storage.write_json(junction / "record.json", {})
+            self.assertEqual(list(target.iterdir()), [])
+        finally:
+            junction.rmdir()
+
+    @unittest.skipUnless(os.name == "nt", "Windows known folders")
+    def test_installed_catalog_ignores_redirected_environment(self):
+        with patch.dict(os.environ, {"LOCALAPPDATA": str(self.root), "APPDATA": str(self.root), "SystemRoot": str(self.root),
+                                     "TEMP": r"C:\Program Files\Common Files"}):
+            catalog = Catalog()
+        self.assertTrue(within(catalog.local, catalog.profile) and within(catalog.roaming, catalog.profile))
+        self.assertNotEqual(catalog.windows, self.root)
+        self.assertIsNone(catalog.temp_root())
 
     def test_corrupt_settings_fall_back_to_defaults(self):
         self.storage.root.mkdir()

@@ -70,10 +70,14 @@ class UITest(unittest.TestCase):
             APP.processEvents()
             self.assertEqual(self.window.stack.currentIndex(), index)
             self.assertTrue(nav.isChecked())
-        self.window.resize(1180, 780)
-        self.window.select_page(1)
-        APP.processEvents()
-        self.assertGreater(self.window.clean_table.table.height(), 200)
+        self.window.resize(self.window.minimumSize())
+        self.assertEqual((self.window.minimumWidth(), self.window.minimumHeight()), (540, 720))
+        for page in (1, 2):
+            self.window.select_page(page)
+            APP.processEvents()
+            table = (self.window.clean_table, self.window.left_table)[page - 1]
+            self.assertGreater(table.table.height(), 180)
+            self.assertLessEqual(table.geometry().right(), self.window.width())
 
     def test_category_controls_stay_in_sync(self):
         self.window.overview_checks["browsers"].click()
@@ -130,11 +134,13 @@ class UITest(unittest.TestCase):
     def test_review_items_require_individual_selection(self):
         manual = self.review_item()
         regular = Finding("registry", "MissingApp", "test", kind="registry", selected=False)
-        self.window.scan_done("leftovers", ScanResult(findings=[manual, regular]))
+        folder = Finding("orphans", "OldEditor", "C:\\Users\\me\\AppData\\Roaming\\OldEditor", 10, kind="tree", selected=False)
+        self.window.scan_done("leftovers", ScanResult(findings=[manual, regular, folder]))
         table = self.window.left_table
         self.assertEqual(table.model.data(table.model.index(0, 2)), "Ручная проверка")
         table.select_visible(True)
         self.assertFalse(manual.selected)
+        self.assertFalse(folder.selected)
         self.assertTrue(regular.selected)
         table.model.setData(table.model.index(0, 0), Qt.CheckState.Checked, Qt.ItemDataRole.CheckStateRole)
         self.assertTrue(manual.selected)

@@ -12,22 +12,25 @@ import time
 
 from PySide6.QtCore import QLockFile, QSize, Qt, QThread, QTimer, Signal, QUrl
 from PySide6.QtGui import QCloseEvent, QDesktopServices, QFont, QFontDatabase
-from PySide6.QtWidgets import (QApplication, QCheckBox, QDialog, QFileDialog, QFrame, QGridLayout,
-    QHBoxLayout, QInputDialog, QLabel, QListWidget, QMainWindow, QMessageBox, QProgressBar,
-    QPushButton, QScrollArea, QSizePolicy, QSpinBox, QStackedWidget, QTextEdit, QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QAbstractButton, QApplication, QCheckBox, QDialog, QFileDialog, QFrame, QGridLayout,
+    QHBoxLayout, QInputDialog, QLabel, QListWidget, QMainWindow, QMessageBox, QProgressBar, QScrollArea,
+    QSizePolicy, QSpinBox, QStackedWidget, QTextEdit, QToolButton, QVBoxLayout, QWidget)
 
 from . import __author__, __version__
 from .appearance import DEFAULT_ACCENT, accent_foreground, make_accent_dialog
-from .catalog import CATEGORIES, DEFAULT_CATEGORIES
+from .catalog import CATEGORIES, DEFAULT_CATEGORIES, LEFTOVER_CATEGORIES
 from .engine import Engine
 from .elevation import ensure_admin
 from .models import ScanResult, size_text
 from .licensing import LicenseConfig, LicenseError, LicenseManager
 from .pro_dialog import ProDialog
-from .safety import is_admin
+from .safety import has_link_ancestor, is_admin
 from .storage import Storage
 from .theme import stylesheet
-from .widgets import DiskRing, FindingsTable, button, card, icon, label
+from .widgets import DiskRing, FindingsTable, button, card, icon, icon_button, label, tab_icon
+
+PAGES = [("Обзор", "home"), ("Очистка", "spark"), ("Остатки", "layers"), ("Файлы", "folder"), ("История", "clock")]
+SETTINGS_PAGE = len(PAGES)
 
 
 class Worker(QThread):
@@ -66,48 +69,28 @@ class MainWindow(QMainWindow):
         self.busy = False
         self.closing = False
         self.results = {"clean": ScanResult(), "leftovers": ScanResult(), "large": ScanResult()}
-        self.clean_scanned = False
-        self.active_operation = ""
-        self.setWindowTitle(f"SCleaner {__version__} — порядок в вашей системе")
-        self.setWindowIcon(icon("spark", "#ab9dff", 64))
-        self.resize(1440, 960)
-        self.setMinimumSize(1180, 780)
-        self.setStyleSheet(stylesheet(self.settings["accent_color"]))
+        self.large_root = None
         self.accent_dialog = None
+        self.setWindowTitle(f"SCleaner {__version__}")
+        self.setWindowIcon(icon("spark", "#ab9dff", 64))
+        self.resize(600, 800)  # 3:4, compact.
+        self.setMinimumSize(540, 720)
+        self.setStyleSheet(stylesheet(self.settings["accent_color"]))
         central = QWidget()
         central.setObjectName("root")
         self.setCentralWidget(central)
-        outer = QHBoxLayout(central)
-        outer.setContentsMargins(0, 0, 0, 0)
-        outer.setSpacing(0)
-        outer.addWidget(self.make_sidebar())
-        body = QVBoxLayout()
+        body = QVBoxLayout(central)
         body.setContentsMargins(0, 0, 0, 0)
         body.setSpacing(0)
-        outer.addLayout(body, 1)
-        body.addWidget(self.make_topbar())
+        body.addWidget(self.make_header())
         self.stack = QStackedWidget()
         body.addWidget(self.stack, 1)
-        self.stack.addWidget(self.scroll_page(self.make_overview()))
-        self.stack.addWidget(self.make_cleaner())
-        self.stack.addWidget(self.make_leftovers())
-        self.stack.addWidget(self.make_large())
-        self.stack.addWidget(self.make_history())
-        self.stack.addWidget(self.scroll_page(self.make_settings()))
-        self.operation_frame = QFrame()
-        self.operation_frame.setObjectName("topbar")
-        operation_layout = QHBoxLayout(self.operation_frame)
-        operation_layout.setContentsMargins(30, 14, 30, 14)
-        self.operation_label = label("Готово к работе", "muted")
-        self.operation_bar = QProgressBar()
-        self.operation_bar.setMaximumWidth(240)
-        self.operation_bar.setTextVisible(False)
-        self.cancel_button = button("Остановить", self.cancel_operation)
-        operation_layout.addWidget(self.operation_label, 1)
-        operation_layout.addWidget(self.operation_bar)
-        operation_layout.addWidget(self.cancel_button)
-        body.addWidget(self.operation_frame)
-        self.operation_frame.hide()
+        for page in (self.scroll_page(self.make_overview()), self.make_cleaner(), self.make_leftovers(),
+                     self.make_large(), self.make_history(), self.scroll_page(self.make_settings())):
+            self.stack.addWidget(page)
+        body.addWidget(self.make_strip())
+        body.addWidget(self.make_tabbar())
+        self.nav = [*self.tabs, self.settings_button]
         self.select_page(0)
         self.refresh_history()
         self.apply_accent(self.settings["accent_color"])
@@ -116,209 +99,345 @@ class MainWindow(QMainWindow):
         self.license_timer.timeout.connect(self.refresh_license)
         self.license_timer.start(30000)
 
-    def make_sidebar(self):
-        sidebar = QFrame()
-        sidebar.setObjectName("sidebar")
-        sidebar.setFixedWidth(224)
-        layout = QVBoxLayout(sidebar)
-        layout.setContentsMargins(18, 27, 18, 24)
-        layout.setSpacing(7)
-        brand = QHBoxLayout()
+    # Layout ---------------------------------------------------------------
+
+    def make_header(self):
+        header = QFrame()
+        header.setObjectName("header")
+        header.setFixedHeight(54)
+        row = QHBoxLayout(header)
+        row.setContentsMargins(16, 0, 10, 0)
+        row.setSpacing(6)
         mark = label()
         mark.setProperty("accentGlyph", "spark")
-        mark.setProperty("accentSize", 34)
-        mark.setPixmap(icon("spark", "#b6a8ff", 34).pixmap(34, 34))
-        brand.addWidget(mark)
-        name = label("SCleaner")
-        name.setStyleSheet("font-size: 23px; font-weight: 700; letter-spacing: -0.6px;")
-        brand.addWidget(name)
-        brand.addStretch()
-        layout.addLayout(brand)
-        layout.addSpacing(5)
-        layout.addWidget(label("ПРОСТРАНСТВО ДЛЯ ВАЖНОГО", "small"))
-        layout.addSpacing(35)
-        layout.addWidget(label("  РАБОЧЕЕ ПРОСТРАНСТВО", "small"))
-        layout.addSpacing(8)
-        self.nav = []
-        for index, (text, glyph) in enumerate([
-            ("Обзор", "home"), ("Очистка системы", "spark"), ("Остатки приложений", "layers"),
-            ("Крупные файлы", "folder"), ("История", "clock"),
-        ]):
-            b = button(text, lambda checked=False, i=index: self.select_page(i), glyph=glyph)
-            b.setObjectName("nav")
-            b.setCheckable(True)
-            b.setIconSize(QSize(19, 19))
-            self.nav.append(b)
-            layout.addWidget(b)
-        layout.addStretch()
-        tip = card()
-        tips = QVBoxLayout(tip)
-        tips.setContentsMargins(15, 18, 15, 18)
-        shield = label()
-        shield.setPixmap(icon("shield", "#7bd6ba", 25).pixmap(25, 25))
-        tips.addWidget(shield)
-        tips.addSpacing(6)
-        tips.addWidget(label("Вы управляете очисткой"))
-        tips.addWidget(label("Сначала просмотр.\nЗатем ваше решение.", "small", True))
-        layout.addWidget(tip)
-        self.pro_button = button("Free · О версии Pro", self.open_pro_dialog, glyph="spark")
-        layout.addWidget(self.pro_button)
-        layout.addSpacing(16)
-        settings = button("Настройки", lambda: self.select_page(5), glyph="settings")
-        settings.setObjectName("nav")
-        settings.setCheckable(True)
-        self.nav.append(settings)
-        layout.addWidget(settings)
-        layout.addSpacing(12)
-        layout.addWidget(label(f"  SCleaner {__version__}  ·  Windows", "small"))
-        layout.addWidget(label(f"  by {__author__}", "small"))
-        return sidebar
+        mark.setProperty("accentSize", 24)
+        row.addWidget(mark)
+        row.addWidget(label("SCleaner", "brand"))
+        row.addWidget(label(__version__, "small"))
+        row.addStretch()
+        self.pro_button = button("Free", self.open_pro_dialog)
+        self.pro_button.setObjectName("pill")
+        self.pro_button.setToolTip("Free и Pro")
+        row.addWidget(self.pro_button)
+        self.accent_button = icon_button("drop", "Цвет акцента", self.open_accent_dialog)
+        row.addWidget(self.accent_button)
+        self.settings_button = icon_button("settings", "Настройки", lambda: self.select_page(SETTINGS_PAGE))
+        self.settings_button.setCheckable(True)
+        row.addWidget(self.settings_button)
+        return header
 
-    def make_topbar(self):
-        top = QFrame()
-        top.setObjectName("topbar")
-        top.setFixedHeight(73)
-        layout = QHBoxLayout(top)
-        layout.setContentsMargins(32, 0, 32, 0)
-        self.breadcrumb = label("Рабочее пространство  /  Обзор", "muted")
-        layout.addWidget(self.breadcrumb)
-        layout.addStretch()
-        self.accent_button = button("Цвет акцента", self.open_accent_dialog, glyph="spark")
-        layout.addWidget(self.accent_button)
-        layout.addSpacing(10)
-        self.status_badge = label("●  Локально на вашем ПК", "badge")
-        self.status_badge.setFixedHeight(28)
-        layout.addWidget(self.status_badge)
-        layout.addSpacing(15)
-        layout.addWidget(label("Администратор" if is_admin() else "Обычный доступ", "small"))
-        return top
+    def make_tabbar(self):
+        bar = QFrame()
+        bar.setObjectName("tabbar")
+        bar.setFixedHeight(60)
+        row = QHBoxLayout(bar)
+        row.setContentsMargins(6, 0, 6, 4)
+        row.setSpacing(2)
+        self.tabs = []
+        for index, (text, glyph) in enumerate(PAGES):
+            tab = QToolButton()
+            tab.setObjectName("tab")
+            tab.setText(text)
+            tab.setCheckable(True)
+            tab.setProperty("tabGlyph", glyph)
+            tab.setIconSize(QSize(20, 20))
+            tab.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextUnderIcon)
+            tab.setCursor(Qt.CursorShape.PointingHandCursor)
+            tab.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+            tab.clicked.connect(lambda checked=False, i=index: self.select_page(i))
+            row.addWidget(tab)
+            self.tabs.append(tab)
+        return bar
+
+    def make_strip(self):
+        self.operation_frame = QFrame()
+        self.operation_frame.setObjectName("strip")
+        row = QHBoxLayout(self.operation_frame)
+        row.setContentsMargins(16, 7, 10, 7)
+        self.operation_label = label("Готово к работе", "muted")
+        self.operation_label.setMinimumWidth(1)
+        row.addWidget(self.operation_label, 1)
+        self.operation_bar = QProgressBar()
+        self.operation_bar.setFixedWidth(120)
+        self.operation_bar.setTextVisible(False)
+        row.addWidget(self.operation_bar)
+        self.cancel_button = button("Стоп", self.cancel_operation)
+        row.addWidget(self.cancel_button)
+        self.operation_frame.hide()
+        return self.operation_frame
 
     def scroll_page(self, widget):
         area = QScrollArea()
         area.setWidgetResizable(True)
+        area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         area.setWidget(widget)
         return area
 
-    def page(self, title, subtitle):
+    def page(self, title, subtitle=""):
         widget = QWidget()
         widget.setObjectName("page")
         layout = QVBoxLayout(widget)
-        layout.setContentsMargins(32, 28, 32, 25)
-        layout.setSpacing(18)
+        layout.setContentsMargins(18, 16, 18, 14)
+        layout.setSpacing(10)
         layout.addWidget(label(title, "title"))
-        layout.addWidget(label(subtitle, "subtitle", True))
+        if subtitle:
+            layout.addWidget(label(subtitle, "subtitle", True))
         return widget, layout
 
-    def make_overview(self):
-        page, layout = self.page("Порядок начинается здесь", "Освободите место для того, что действительно важно.")
-        layout.addSpacing(2)
-        hero = QFrame()
-        hero.setObjectName("hero")
-        hero.setMinimumHeight(258)
-        hero_layout = QHBoxLayout(hero)
-        hero_layout.setContentsMargins(30, 22, 27, 22)
-        words = QVBoxLayout()
-        words.setSpacing(10)
-        words.addWidget(label("УХОД ЗА ВАШЕЙ СИСТЕМОЙ", "eyebrow"))
-        headline = label("Меньше лишнего.\nБольше пространства.")
-        headline.setStyleSheet("font-size: 31px; font-weight: 700; letter-spacing: -0.7px;")
-        words.addWidget(headline)
-        words.addWidget(label("Найдём накопившиеся кэши и временные файлы.\nВы сами выберете, с чем пора расстаться.", "subtitle", True))
-        words.addSpacing(5)
-        action_row = QHBoxLayout()
-        self.hero_scan = button("Сканировать систему", self.start_scan, True, "search")
-        self.hero_scan.setMinimumHeight(43)
-        action_row.addWidget(self.hero_scan)
-        action_row.addWidget(label("Ничего не удаляет", "small"))
-        action_row.addStretch()
-        words.addLayout(action_row)
-        hero_layout.addLayout(words, 1)
-        self.disk_ring = DiskRing()
-        hero_layout.addWidget(self.disk_ring)
-        layout.addWidget(hero)
-        metrics = QHBoxLayout()
-        metrics.setSpacing(15)
-        self.metric_values = []
-        for title, value, subtitle, glyph, color in [
-            ("Найдено для очистки", "—", "Сначала запустите сканирование", "search", "#b4a5ff"),
-            ("Освобождено всего", "0 Б", "За всё время работы SCleaner", "spark", "#7cdbc0"),
-            ("Последняя очистка", "Ещё не было", "Начнём с первого сканирования", "clock", "#89b7ee"),
-        ]:
-            box = card()
-            box_layout = QVBoxLayout(box)
-            box_layout.setContentsMargins(20, 18, 20, 18)
-            row = QHBoxLayout()
-            row.addWidget(label(title, "muted"), 1)
-            pic = label()
-            if glyph == "search":
-                pic.setProperty("accentGlyph", glyph)
-                pic.setProperty("accentSize", 20)
-            pic.setPixmap(icon(glyph, color, 20).pixmap(20, 20))
-            row.addWidget(pic)
-            box_layout.addLayout(row)
-            metric = label(value, "metric")
-            if title == "Последняя очистка":
-                metric.setStyleSheet("font-size: 23px; font-weight: 600;")
-            box_layout.addWidget(metric)
-            description = label(subtitle, "small", True)
-            box_layout.addWidget(description)
-            self.metric_values.append((metric, description))
-            metrics.addWidget(box, 1)
-        layout.addLayout(metrics)
-        layout.addSpacing(6)
-        section = QHBoxLayout()
-        section.addWidget(label("Что приведём в порядок", "section"))
-        section.addStretch()
-        details = button("Настроить очистку  →", lambda: self.select_page(1))
-        details.setObjectName("ghost")
-        section.addWidget(details)
-        layout.addLayout(section)
-        categories = QGridLayout()
-        categories.setSpacing(14)
-        self.overview_checks = {}
-        for index, key in enumerate(DEFAULT_CATEGORIES):
-            box, checkbox = self.category_card(key, self.settings["categories"])
-            self.overview_checks[key] = checkbox
-            checkbox.toggled.connect(lambda checked, k=key: self.sync_category(k, checked, "overview"))
-            categories.addWidget(box, index // 2, index % 2)
-        layout.addLayout(categories)
-        layout.addSpacing(2)
-        foot = QHBoxLayout()
-        pic = label()
-        pic.setPixmap(icon("shield", "#78cbb0", 17).pixmap(17, 17))
-        foot.addWidget(pic)
-        foot.addWidget(label("Пароли, закладки, документы и сохранённые сессии остаются на месте.", "small"))
-        foot.addStretch()
-        layout.addLayout(foot)
-        layout.addStretch()
-        return page
+    def accent_label(self, glyph, size):
+        result = label()
+        result.setProperty("accentGlyph", glyph)
+        result.setProperty("accentSize", size)
+        result.setFixedWidth(size + 4)
+        return result
 
-    def category_card(self, key, selected):
+    def chip(self, key, checked):
+        title, description, _ = CATEGORIES[key]
+        result = QCheckBox(title)
+        result.setObjectName("chip")
+        result.setToolTip(description)
+        result.setChecked(checked)
+        result.setCursor(Qt.CursorShape.PointingHandCursor)
+        return result
+
+    def category_row(self, key, selected):
         title, description, glyph = CATEGORIES[key]
-        box = card()
-        box.setMinimumHeight(91)
-        layout = QHBoxLayout(box)
-        layout.setContentsMargins(18, 15, 18, 15)
-        layout.setSpacing(14)
-        pic = label()
-        pic.setPixmap(icon(glyph, "#b6a7fa", 26).pixmap(26, 26))
-        pic.setProperty("accentGlyph", glyph)
-        pic.setProperty("accentSize", 26)
-        pic.setFixedWidth(32)
-        layout.addWidget(pic)
+        box = card("row")
+        row = QHBoxLayout(box)
+        row.setContentsMargins(12, 7, 12, 7)
+        row.setSpacing(11)
+        row.addWidget(self.accent_label(glyph, 22))
         texts = QVBoxLayout()
-        texts.setSpacing(5)
-        title_label = label(title)
-        title_label.setStyleSheet("font-size: 14px; font-weight: 600;")
-        texts.addWidget(title_label)
+        texts.setSpacing(1)
+        texts.addWidget(label(title, "rowTitle"))
         texts.addWidget(label(description, "small", True))
-        layout.addLayout(texts, 1)
+        row.addLayout(texts, 1)
         checkbox = QCheckBox()
         checkbox.setAccessibleName(title)
         checkbox.setToolTip("Включить в сканирование: " + title)
         checkbox.setChecked(key in selected)
-        layout.addWidget(checkbox)
+        row.addWidget(checkbox)
         return box, checkbox
+
+    def action_row(self, *widgets, stretch_index=1):
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        for index, widget in enumerate(widgets):
+            row.addWidget(widget, 1 if index == stretch_index else 0)
+        return row
+
+    # Pages ----------------------------------------------------------------
+
+    def make_overview(self):
+        page, layout = self.page("Порядок начинается здесь")
+        hero = card("hero")
+        hero_layout = QVBoxLayout(hero)
+        hero_layout.setContentsMargins(16, 14, 16, 16)
+        hero_layout.setSpacing(12)
+        top = QHBoxLayout()
+        top.setSpacing(12)
+        self.disk_ring = DiskRing(132)
+        top.addWidget(self.disk_ring)
+        words = QVBoxLayout()
+        words.setSpacing(6)
+        words.addStretch()
+        words.addWidget(label("УХОД ЗА СИСТЕМОЙ", "eyebrow"))
+        words.addWidget(label("Меньше лишнего.\nБольше пространства.", "headline"))
+        words.addWidget(label("Кэши, временные файлы и следы удалённых программ. Вы решаете, что удалить.", "subtitle", True))
+        words.addStretch()
+        top.addLayout(words, 1)
+        hero_layout.addLayout(top)
+        self.hero_scan = button("Сканировать систему", self.start_scan, True, "search")
+        self.hero_scan.setMinimumHeight(38)
+        hero_layout.addWidget(self.hero_scan)
+        layout.addWidget(hero)
+        metrics = QHBoxLayout()
+        metrics.setSpacing(8)
+        self.metric_values = []
+        for title, value, subtitle, glyph, color in [
+            ("Найдено", "—", "Нет сканирования", "search", None),
+            ("Освобождено", "0 Б", "За всё время", "spark", "#7cdbc0"),
+            ("Последняя", "—", "Очистки не было", "clock", "#89b7ee"),
+        ]:
+            box = card()
+            column = QVBoxLayout(box)
+            column.setContentsMargins(12, 9, 12, 10)
+            column.setSpacing(2)
+            heading = QHBoxLayout()
+            heading.addWidget(label(title, "small"), 1)
+            pic = self.accent_label(glyph, 15) if color is None else label()
+            if color:
+                pic.setPixmap(icon(glyph, color, 15).pixmap(15, 15))
+            heading.addWidget(pic)
+            column.addLayout(heading)
+            metric = label(value, "metric")
+            description = label(subtitle, "small")
+            column.addWidget(metric)
+            column.addWidget(description)
+            self.metric_values.append((metric, description))
+            metrics.addWidget(box, 1)
+        layout.addLayout(metrics)
+        section = QHBoxLayout()
+        section.addWidget(label("Что приведём в порядок", "section"), 1)
+        details = button("Настроить  →", lambda: self.select_page(1))
+        details.setObjectName("ghost")
+        section.addWidget(details)
+        layout.addLayout(section)
+        self.overview_checks = {}
+        for key in DEFAULT_CATEGORIES:
+            box, checkbox = self.category_row(key, self.settings["categories"])
+            self.overview_checks[key] = checkbox
+            checkbox.toggled.connect(lambda checked, k=key: self.sync_category(k, checked, "overview"))
+            layout.addWidget(box)
+        foot = QHBoxLayout()
+        shield = label()
+        shield.setPixmap(icon("shield", "#78cbb0", 15).pixmap(15, 15))
+        foot.addWidget(shield)
+        foot.addWidget(label("Пароли, закладки, документы и сессии остаются на месте.", "small"), 1)
+        layout.addLayout(foot)
+        layout.addStretch()
+        return page
+
+    def make_cleaner(self):
+        page, layout = self.page("Очистка системы", "Выберите категории, изучите найденное и удалите то, что не нужно.")
+        grid = QGridLayout()
+        grid.setSpacing(7)
+        self.clean_checks = {}
+        for index, key in enumerate(DEFAULT_CATEGORIES):
+            chip = self.chip(key, key in self.settings["categories"])
+            self.clean_checks[key] = chip
+            chip.toggled.connect(lambda checked, k=key: self.sync_category(k, checked, "clean"))
+            grid.addWidget(chip, index // 2, index % 2)
+        layout.addLayout(grid)
+        self.scan_button = button("Сканировать", self.start_scan, True, "search")
+        self.scan_summary = label("Сканирование ещё не запускалось", "muted", True)
+        layout.addLayout(self.action_row(self.scan_button, self.scan_summary,
+                                         icon_button("download", "Сохранить отчёт", lambda: self.export_result("clean"))))
+        self.clean_table = FindingsTable(categories=DEFAULT_CATEGORIES)
+        self.clean_table.model.selection_changed.connect(lambda: self.update_selection("clean"))
+        layout.addWidget(self.clean_table, 1)
+        self.clean_selection = label("Ничего не выбрано", "muted")
+        self.clean_notes = button("Примечания", lambda: self.show_notes("clean"))
+        self.clean_button = button("Очистить", lambda: self.start_clean("clean"), True, "spark")
+        self.clean_button.setEnabled(False)
+        layout.addLayout(self.action_row(self.clean_selection, self.clean_notes, self.clean_button, stretch_index=0))
+        layout.addWidget(label("Закройте браузеры и приложения перед сканированием. Свежие и занятые файлы пропускаются.", "small", True))
+        return page
+
+    def make_leftovers(self):
+        page, layout = self.page("Остатки программ", "Папки, пустые каталоги и записи реестра программ, которых больше нет.")
+        layout.addWidget(label("Отсутствие программы нельзя доказать полностью: находки сняты с выбора, каждую нужно подтвердить.", "warning", True))
+        grid = QGridLayout()
+        grid.setSpacing(7)
+        self.left_checks = {}
+        for index, key in enumerate(LEFTOVER_CATEGORIES):
+            self.left_checks[key] = self.chip(key, True)
+            grid.addWidget(self.left_checks[key], index // 2, index % 2)
+        self.registry_review = QCheckBox("Ручная проверка реестра")
+        self.registry_review.setObjectName("chip")
+        self.registry_review.setChecked(True)
+        self.registry_review.setToolTip("Также показать ключи без достаточных данных. Выбор каждой записи — вручную; перед удалением нужно подтвердить, что приложение удалено.")
+        grid.addWidget(self.registry_review, 1, 1)
+        layout.addLayout(grid)
+        self.left_scan = button("Проверить", self.start_leftover_scan, True, "search")
+        self.left_summary = label("Проверка ещё не запускалась", "muted", True)
+        layout.addLayout(self.action_row(self.left_scan, self.left_summary,
+                                         icon_button("download", "Сохранить отчёт", lambda: self.export_result("leftovers"))))
+        self.left_table = FindingsTable(categories=LEFTOVER_CATEGORIES)
+        self.left_table.model.selection_changed.connect(lambda: self.update_selection("leftovers"))
+        layout.addWidget(self.left_table, 1)
+        self.left_selection = label("Ничего не выбрано", "muted")
+        self.left_clean = button("Удалить", lambda: self.start_clean("leftovers"), glyph="trash")
+        self.left_clean.setEnabled(False)
+        layout.addLayout(self.action_row(self.left_selection, button("Причины", lambda: self.show_notes("leftovers")),
+                                         self.left_clean, stretch_index=0))
+        layout.addWidget(label("Перед удалением ключей реестра создаётся копия. Папки удаляются безвозвратно.", "small", True))
+        return page
+
+    def make_large(self):
+        page, layout = self.page("Куда уходит место", "Самые объёмные файлы в выбранной папке. Этот экран ничего не удаляет.")
+        self.large_folder = label("Папка не выбрана", "muted")
+        self.large_folder.setMinimumWidth(1)
+        self.choose_large_button = button("Папка…", self.choose_large, glyph="folder")
+        layout.addLayout(self.action_row(self.large_folder, self.choose_large_button, stretch_index=0))
+        self.large_size = QSpinBox()
+        self.large_size.setRange(10, 100000)
+        self.large_size.setPrefix("от ")
+        self.large_size.setSuffix(" МБ")
+        self.large_size.setValue(self.settings["large_mb"])
+        self.large_size.setFixedWidth(130)
+        self.large_scan = button("Найти", self.start_large_scan, True, "search")
+        self.large_scan.setEnabled(False)
+        self.large_summary = label("Укажите папку для анализа", "muted", True)
+        layout.addLayout(self.action_row(self.large_size, self.large_scan, self.large_summary,
+                                         icon_button("download", "Сохранить отчёт", lambda: self.export_result("large")), stretch_index=2))
+        self.large_table = FindingsTable(readonly=True)
+        layout.addWidget(self.large_table, 1)
+        layout.addLayout(self.action_row(label("Правый клик → «Показать в Проводнике».", "small", True),
+                                         button("Примечания", lambda: self.show_notes("large")), stretch_index=0))
+        return page
+
+    def make_history(self):
+        page, layout = self.page("История", "Отчёт о каждой очистке. Копии записей реестра хранятся отдельно.")
+        self.restore_button = button("Восстановить реестр", self.restore_registry, glyph="layers")
+        layout.addLayout(self.action_row(button("Обновить", self.refresh_history, glyph="clock"),
+                                         button("Папка отчётов", self.open_history_folder, glyph="folder"),
+                                         QWidget(), self.restore_button, stretch_index=2))
+        self.history_list = QListWidget()
+        self.history_list.itemDoubleClicked.connect(self.history_details)
+        layout.addWidget(self.history_list, 1)
+        layout.addWidget(label("Двойной клик — подробности и причины пропуска. Удалённые файлы не восстанавливаются.", "small", True))
+        return page
+
+    def settings_card(self, layout, title, description=""):
+        box = card()
+        column = QVBoxLayout(box)
+        column.setContentsMargins(16, 13, 16, 14)
+        column.setSpacing(8)
+        column.addWidget(label(title, "section"))
+        if description:
+            column.addWidget(label(description, "muted", True))
+        layout.addWidget(box)
+        return column
+
+    def make_settings(self):
+        page, layout = self.page("Настройки", "Настройки и история хранятся на этом компьютере.")
+        column = self.settings_card(layout, "Лицензия")
+        self.license_status = label("Free", "badge")
+        self.license_status.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
+        column.addLayout(self.action_row(self.license_status, QWidget(), button("Free / Pro…", self.open_pro_dialog)))
+        column = self.settings_card(layout, "Цвет акцента")
+        self.accent_value = label(self.settings["accent_color"].upper(), "muted")
+        column.addLayout(self.action_row(self.accent_value, button("Изменить…", self.open_accent_dialog, glyph="drop"), stretch_index=0))
+        column = self.settings_card(layout, "Возраст файлов", "Не предлагать файлы, изменённые за указанное число часов. Минимум — 1 час.")
+        self.age = QSpinBox()
+        self.age.setRange(1, 720)
+        self.age.setSuffix(" ч")
+        self.age.setValue(self.settings["age_hours"])
+        self.age.setFixedWidth(130)
+        column.addWidget(self.age)
+        column = self.settings_card(layout, "Исключения", "Эти папки и всё внутри них не сканируются и не очищаются.")
+        self.exclusions = QListWidget()
+        self.exclusions.addItems(self.settings["exclusions"])
+        self.exclusions.setMinimumHeight(80)
+        self.exclusions.setMaximumHeight(140)
+        column.addWidget(self.exclusions)
+        column.addLayout(self.action_row(button("Добавить папку", self.add_exclusion, glyph="folder"),
+                                         button("Удалить из списка", self.remove_exclusion), QWidget(), stretch_index=2))
+        self.settings_notice = label("", "muted")
+        layout.addLayout(self.action_row(button("Сохранить настройки", self.save_settings, True, "check"), self.settings_notice))
+        column = self.settings_card(layout, "Инструменты Windows", "Корзина, компоненты Windows и программы — штатными средствами.")
+        column.addLayout(self.action_row(
+            button("Память устройства", lambda: QDesktopServices.openUrl(QUrl("ms-settings:storagesense")), glyph="disk"),
+            button("Приложения", lambda: QDesktopServices.openUrl(QUrl("ms-settings:appsfeatures")), glyph="grid"),
+            QWidget(), stretch_index=2))
+        access = "Администратор" if is_admin() else "Обычный доступ"
+        data = str(self.storage.root).replace("\\", "\\​")  # Lets the narrow window wrap the path.
+        layout.addWidget(label(f"SCleaner {__version__} · by {__author__} · {access} · без телеметрии\nДанные: {data}", "small", True))
+        layout.addStretch()
+        return page
+
+    # Behaviour ------------------------------------------------------------
 
     def sync_category(self, key, checked, source):
         checks = self.clean_checks if source == "overview" else self.overview_checks
@@ -327,196 +446,10 @@ class MainWindow(QMainWindow):
         checks[key].blockSignals(False)
         self.settings["categories"] = [k for k, c in checks.items() if c.isChecked()]
 
-    def make_cleaner(self):
-        page, layout = self.page("Очистка системы", "Выберите категории, изучите найденное и удалите только то, что вам больше не нужно.")
-        categories = QGridLayout()
-        categories.setSpacing(12)
-        self.clean_checks = {}
-        for index, key in enumerate(DEFAULT_CATEGORIES):
-            box, checkbox = self.category_card(key, self.settings["categories"])
-            self.clean_checks[key] = checkbox
-            checkbox.toggled.connect(lambda checked, k=key: self.sync_category(k, checked, "clean"))
-            categories.addWidget(box, index // 2, index % 2)
-        layout.addLayout(categories)
-        actions = QHBoxLayout()
-        self.scan_button = button("Сканировать", self.start_scan, True, "search")
-        actions.addWidget(self.scan_button)
-        self.scan_summary = label("Сканирование ещё не запускалось", "muted")
-        actions.addWidget(self.scan_summary)
-        actions.addStretch()
-        actions.addWidget(button("Отчёт", lambda: self.export_result("clean"), glyph="download"))
-        layout.addLayout(actions)
-        self.clean_table = FindingsTable()
-        self.clean_table.model.selection_changed.connect(lambda: self.update_selection("clean"))
-        layout.addWidget(self.clean_table, 1)
-        bottom = QHBoxLayout()
-        self.clean_selection = label("Ничего не выбрано", "muted")
-        bottom.addWidget(self.clean_selection, 1)
-        self.clean_notes = button("Примечания", lambda: self.show_notes("clean"))
-        bottom.addWidget(self.clean_notes)
-        self.clean_button = button("Очистить выбранное", lambda: self.start_clean("clean"), True, "spark")
-        self.clean_button.setEnabled(False)
-        bottom.addWidget(self.clean_button)
-        layout.addLayout(bottom)
-        layout.addWidget(label("Закройте браузеры и приложения перед сканированием. Свежие и занятые файлы будут пропущены.", "small", True))
-        return page
-
-    def make_leftovers(self):
-        page, layout = self.page("Остатки приложений", "Записи удаления, ключи приложений в HKLM\\SOFTWARE и пустые папки в AppData.")
-        layout.addWidget(label("Требует вашего внимания: отсутствующий файл или пустая папка не всегда означают остаток удалённой программы. Все находки здесь сняты с выбора по умолчанию.", "warning", True))
-        checks = QHBoxLayout()
-        self.left_checks = {}
-        for key in ("registry", "empty"):
-            box, checkbox = self.category_card(key, ("registry", "empty"))
-            self.left_checks[key] = checkbox
-            checks.addWidget(box, 1)
-        layout.addLayout(checks)
-        actions = QHBoxLayout()
-        self.left_scan = button("Проверить остатки", self.start_leftover_scan, True, "search")
-        actions.addWidget(self.left_scan)
-        self.registry_review = QCheckBox("Ручная проверка")
-        self.registry_review.setChecked(True)
-        self.registry_review.setToolTip("Также показать ключи без достаточных данных. Выбор каждой записи — вручную; перед удалением нужно подтвердить, что приложение удалено.")
-        actions.addWidget(self.registry_review)
-        self.left_summary = label("Проверка ещё не запускалась", "muted")
-        self.left_summary.setWordWrap(True)
-        actions.addWidget(self.left_summary, 1)
-        actions.addWidget(button("Отчёт", lambda: self.export_result("leftovers"), glyph="download"))
-        layout.addLayout(actions)
-        self.left_table = FindingsTable()
-        self.left_table.model.selection_changed.connect(lambda: self.update_selection("leftovers"))
-        layout.addWidget(self.left_table, 1)
-        bottom = QHBoxLayout()
-        self.left_selection = label("Ничего не выбрано", "muted")
-        bottom.addWidget(self.left_selection, 1)
-        bottom.addWidget(button("Причины пропуска", lambda: self.show_notes("leftovers")))
-        self.left_clean = button("Удалить выбранное", lambda: self.start_clean("leftovers"), glyph="trash")
-        self.left_clean.setEnabled(False)
-        bottom.addWidget(self.left_clean)
-        layout.addLayout(bottom)
-        layout.addWidget(label("«Ручная проверка» — записи без доказательства удаления приложения; выбирайте их по одной. Перед удалением создаётся копия.", "small", True))
-        return page
-
-    def make_large(self):
-        page, layout = self.page("Куда уходит место", "Найдите самые объёмные файлы и решите, какие из них вам нужны.")
-        panel = card()
-        row = QHBoxLayout(panel)
-        row.setContentsMargins(18, 18, 18, 18)
-        self.large_folder = label("Папка не выбрана", "muted", True)
-        row.addWidget(self.large_folder, 1)
-        self.choose_large_button = button("Выбрать папку", self.choose_large, glyph="folder")
-        row.addWidget(self.choose_large_button)
-        layout.addWidget(panel)
-        actions = QHBoxLayout()
-        actions.addWidget(label("Минимальный размер", "muted"))
-        self.large_size = QSpinBox()
-        self.large_size.setRange(10, 100000)
-        self.large_size.setSuffix(" МБ")
-        self.large_size.setValue(self.settings["large_mb"])
-        self.large_size.setFixedWidth(140)
-        actions.addWidget(self.large_size)
-        self.large_scan = button("Найти файлы", self.start_large_scan, True, "search")
-        actions.addWidget(self.large_scan)
-        self.large_scan.setEnabled(False)
-        actions.addStretch()
-        actions.addWidget(button("Отчёт", lambda: self.export_result("large"), glyph="download"))
-        layout.addLayout(actions)
-        self.large_summary = label("Укажите папку для анализа", "muted")
-        layout.addWidget(self.large_summary)
-        self.large_table = FindingsTable(readonly=True)
-        layout.addWidget(self.large_table, 1)
-        note = QHBoxLayout()
-        note.addWidget(label("Правый клик → «Показать в Проводнике». Этот экран ничего не удаляет.", "note", True), 1)
-        note.addWidget(button("Примечания", lambda: self.show_notes("large")))
-        layout.addLayout(note)
-        return page
-
-    def make_history(self):
-        page, layout = self.page("История и восстановление", "Каждая очистка оставляет понятный отчёт. Копии реестра сохраняются отдельно.")
-        actions = QHBoxLayout()
-        actions.addWidget(button("Обновить", self.refresh_history, glyph="clock"))
-        actions.addWidget(button("Открыть папку отчётов", self.open_history_folder, glyph="folder"))
-        actions.addStretch()
-        self.restore_button = button("Восстановить запись реестра", self.restore_registry, glyph="layers")
-        actions.addWidget(self.restore_button)
-        layout.addLayout(actions)
-        self.history_list = QListWidget()
-        self.history_list.itemDoubleClicked.connect(self.history_details)
-        layout.addWidget(self.history_list, 1)
-        layout.addWidget(label("Двойной клик по операции — подробности и причины пропуска. Удалённые кэши не восстанавливаются; история хранит отчёт об их удалении.", "note", True))
-        return page
-
-    def make_settings(self):
-        page, layout = self.page("Настройки", "Настройте очистку под себя. Настройки и история очистки хранятся на этом компьютере.")
-        license_panel = card()
-        license_row = QHBoxLayout(license_panel)
-        license_row.setContentsMargins(23, 20, 23, 20)
-        license_row.addWidget(label("Лицензия SCleaner", "section"), 1)
-        self.license_status = label("Free", "badge")
-        license_row.addWidget(self.license_status)
-        license_row.addWidget(button("Free / Pro…", self.open_pro_dialog))
-        layout.addWidget(license_panel)
-        appearance = card()
-        appearance_row = QHBoxLayout(appearance)
-        appearance_row.setContentsMargins(23, 20, 23, 20)
-        appearance_row.addWidget(label("Цвет акцента", "section"), 1)
-        self.accent_value = label(self.settings["accent_color"].upper(), "muted")
-        appearance_row.addWidget(self.accent_value)
-        appearance_row.addWidget(button("Изменить цвет…", self.open_accent_dialog, glyph="spark"))
-        layout.addWidget(appearance)
-        panel = card()
-        settings_layout = QVBoxLayout(panel)
-        settings_layout.setContentsMargins(23, 23, 23, 23)
-        settings_layout.setSpacing(15)
-        settings_layout.addWidget(label("Возраст файлов", "section"))
-        settings_layout.addWidget(label("Не предлагать файлы, изменённые за последние указанное число часов. Минимум — 1 час.", "muted", True))
-        self.age = QSpinBox()
-        self.age.setRange(1, 720)
-        self.age.setSuffix(" ч")
-        self.age.setValue(self.settings["age_hours"])
-        self.age.setFixedWidth(155)
-        settings_layout.addWidget(self.age)
-        layout.addWidget(panel)
-        panel = card()
-        exceptions = QVBoxLayout(panel)
-        exceptions.setContentsMargins(23, 23, 23, 23)
-        exceptions.addWidget(label("Исключения", "section"))
-        exceptions.addWidget(label("Эти папки и всё внутри них будут исключены из сканирования и очистки.", "muted", True))
-        self.exclusions = QListWidget()
-        self.exclusions.addItems(self.settings["exclusions"])
-        self.exclusions.setMinimumHeight(110)
-        self.exclusions.setMaximumHeight(180)
-        exceptions.addWidget(self.exclusions)
-        actions = QHBoxLayout()
-        actions.addWidget(button("Добавить папку", self.add_exclusion, glyph="folder"))
-        actions.addWidget(button("Удалить из списка", self.remove_exclusion))
-        actions.addStretch()
-        exceptions.addLayout(actions)
-        layout.addWidget(panel)
-        save_row = QHBoxLayout()
-        save_row.addWidget(button("Сохранить настройки", self.save_settings, True, "check"))
-        self.settings_notice = label("", "muted")
-        save_row.addWidget(self.settings_notice, 1)
-        layout.addLayout(save_row)
-        panel = card()
-        system = QVBoxLayout(panel)
-        system.setContentsMargins(23, 23, 23, 23)
-        system.addWidget(label("Инструменты Windows", "section"))
-        system.addWidget(label("Корзина, компоненты Windows и установленные программы управляются штатными средствами.", "muted", True))
-        actions = QHBoxLayout()
-        actions.addWidget(button("Память устройства", lambda: QDesktopServices.openUrl(QUrl("ms-settings:storagesense")), glyph="disk"))
-        actions.addWidget(button("Установленные приложения", lambda: QDesktopServices.openUrl(QUrl("ms-settings:appsfeatures")), glyph="grid"))
-        actions.addStretch()
-        system.addLayout(actions)
-        layout.addWidget(panel)
-        layout.addWidget(label(f"SCleaner {__version__} · by {__author__} · Python + Qt · Без телеметрии\nДанные приложения: {self.storage.root}", "small", True))
-        layout.addStretch()
-        return page
-
     def refresh_license(self):
         state = self.licenses.state()
         self.license_status.setText(state.title)
-        self.pro_button.setText(state.title if state.is_pro else "Free · О версии Pro")
+        self.pro_button.setText(state.title)
 
     def open_pro_dialog(self):
         if self.pro_dialog is None:
@@ -531,7 +464,6 @@ class MainWindow(QMainWindow):
         self.stack.setCurrentIndex(index)
         for i, nav in enumerate(self.nav):
             nav.setChecked(index == i)
-        self.breadcrumb.setText("Рабочее пространство  /  " + self.nav[index].text())
         if index == 0:
             self.disk_ring.refresh()
         if index == 4:
@@ -541,12 +473,10 @@ class MainWindow(QMainWindow):
         if self.busy:
             return
         self.busy = True
-        self.active_operation = title
         self.operation_frame.show()
         self.operation_label.setText(title)
         self.operation_bar.setRange(0, 0)
         self.cancel_button.setEnabled(True)
-        self.status_badge.setText("●  " + title)
         self.update_buttons()
         self.worker = Worker(task, self)
         self.worker.done.connect(on_done)
@@ -558,13 +488,13 @@ class MainWindow(QMainWindow):
     def update_buttons(self):
         for b in (self.hero_scan, self.scan_button, self.left_scan, self.choose_large_button, self.restore_button):
             b.setEnabled(not self.busy)
-        self.large_scan.setEnabled(not self.busy and bool(getattr(self, "large_root", None)))
+        self.large_scan.setEnabled(not self.busy and bool(self.large_root))
         for kind, table, clean in (("clean", self.clean_table, self.clean_button), ("leftovers", self.left_table, self.left_clean)):
             table.setEnabled(not self.busy)
             clean.setEnabled(not self.busy and any(f.selected for f in self.results[kind].findings))
 
     def progress_changed(self, value, maximum, text):
-        self.operation_label.setText(text[:100])
+        self.operation_label.setText(text[:80])
         self.operation_bar.setRange(0, maximum)
         if maximum:
             self.operation_bar.setValue(value)
@@ -573,7 +503,7 @@ class MainWindow(QMainWindow):
         if self.worker:
             self.worker.cancel.set()
             self.cancel_button.setEnabled(False)
-            self.operation_label.setText("Останавливаем операцию после текущего объекта…")
+            self.operation_label.setText("Останавливаем после текущего объекта…")
 
     def operation_failed(self, message):
         self.operation_label.setText("Операция не завершена")
@@ -581,7 +511,6 @@ class MainWindow(QMainWindow):
 
     def operation_finished(self):
         self.busy = False
-        self.status_badge.setText("●  Локально на вашем ПК")
         self.operation_frame.hide()
         self.update_buttons()
         self.refresh_history()
@@ -606,7 +535,7 @@ class MainWindow(QMainWindow):
     def start_leftover_scan(self):
         categories = [key for key, checkbox in self.left_checks.items() if checkbox.isChecked()]
         if not categories:
-            self.message("Выберите категории", "Отметьте реестр или пустые папки.")
+            self.message("Выберите категории", "Отметьте папки программ, реестр или пустые папки.")
             return
         settings = {**self.settings, "registry_review": self.registry_review.isChecked()}
         self.launch(lambda cancel, progress: self.engine.scan(categories, settings, cancel, progress), lambda result: self.scan_done("leftovers", result), "Проверка остатков")
@@ -616,13 +545,15 @@ class MainWindow(QMainWindow):
         if folder:
             self.large_root = folder
             self.large_folder.setText(folder)
+            self.large_folder.setToolTip(folder)
             self.large_scan.setEnabled(not self.busy)
 
     def start_large_scan(self):
-        if not getattr(self, "large_root", None):
+        if not self.large_root:
             return
         settings = {**self.settings, "large_mb": self.large_size.value()}
-        self.launch(lambda cancel, progress: self.engine.large_files(self.large_root, settings, cancel, progress), lambda result: self.scan_done("large", result), "Анализ файлов")
+        root = self.large_root
+        self.launch(lambda cancel, progress: self.engine.large_files(root, settings, cancel, progress), lambda result: self.scan_done("large", result), "Анализ файлов")
 
     def scan_done(self, kind, result):
         self.results[kind] = result
@@ -630,18 +561,17 @@ class MainWindow(QMainWindow):
         table.set_items(result.findings)
         count = len(result.findings)
         summary = f"{count:,} объектов · {size_text(result.total_size)}".replace(",", " ")
-        review_count = sum(bool(f.registry.get("review_required")) for f in result.findings)
+        review_count = sum(f.needs_review for f in result.findings)
         if review_count:
-            summary += f" · ручная проверка: {review_count}"
+            summary += f" · требуют проверки: {review_count}"
         if result.cancelled:
             summary = "Остановлено · " + summary
         if result.notes:
             summary += f" · примечаний: {len(result.notes)}"
         {"clean": self.scan_summary, "leftovers": self.left_summary, "large": self.large_summary}[kind].setText(summary)
         if kind == "clean":
-            self.clean_scanned = True
             self.metric_values[0][0].setText(size_text(result.total_size))
-            self.metric_values[0][1].setText(f"{count:,} объектов в последнем сканировании".replace(",", " "))
+            self.metric_values[0][1].setText(f"{count:,} объектов".replace(",", " "))
         self.update_buttons()
 
     def update_selection(self, kind):
@@ -649,9 +579,6 @@ class MainWindow(QMainWindow):
         selected = [f for f in table.model.items if f.selected]
         target = self.clean_selection if kind == "clean" else self.left_selection
         target.setText(f"Выбрано: {len(selected):,} · {size_text(sum(f.size for f in selected))}".replace(",", " "))
-        self.update_buttons_if_ready()
-
-    def update_buttons_if_ready(self):
         if hasattr(self, "restore_button"):
             self.update_buttons()
 
@@ -661,27 +588,30 @@ class MainWindow(QMainWindow):
         selected = [f for f in self.results[kind].findings if f.selected]
         if not selected:
             return
-        count, total = len(selected), sum(f.size for f in selected)
-        registry_count = sum(f.kind == "registry" for f in selected)
-        folders = sum(f.kind == "directory" for f in selected)
-        description = f"Выбрано объектов: {count:,}".replace(",", " ")
-        if any(f.kind == "file" for f in selected):
-            description += f"\nОбъём файлов: {size_text(total)}\n\nКэши и временные файлы будут удалены безвозвратно. Закройте использующие их приложения."
+        files = [f for f in selected if f.kind == "file"]
+        folders = [f for f in selected if f.kind == "tree"]
+        empty = sum(f.kind == "directory" for f in selected)
+        registry = [f for f in selected if f.kind == "registry"]
+        description = f"Выбрано объектов: {len(selected):,}".replace(",", " ")
+        if files:
+            description += f"\nОбъём файлов: {size_text(sum(f.size for f in files))}\n\nКэши и временные файлы будут удалены безвозвратно. Закройте использующие их приложения."
         if folders:
-            description += f"\n\nПустых папок: {folders}. Убедитесь, что они вам не нужны."
-        if registry_count:
-            description += f"\n\nЗаписей реестра: {registry_count}. До удаления будет сохранена копия каждой записи. Восстановление — в разделе «История»."
-        software = [f for f in selected if f.registry.get("kind") == "software"]
+            description += f"\n\nПапок удалённых программ: {len(folders)}, {size_text(sum(f.size for f in folders))}. Они будут удалены безвозвратно со всем содержимым. Перед удалением SCleaner ещё раз сверит их со списком установленных программ."
+        if empty:
+            description += f"\n\nПустых папок: {empty}. Убедитесь, что они вам не нужны."
+        if registry:
+            description += f"\n\nЗаписей реестра: {len(registry)}. До удаления будет сохранена копия каждой записи. Восстановление — в разделе «История»."
+        software = [f for f in registry if f.registry.get("kind") == "software"]
         if software:
-            description += f"\n\nВетки HKLM\\SOFTWARE: {len(software)}. Будут удалены и их вложенные настройки — всего ключей: {sum(f.registry.get('key_count', 1) for f in software)}. Убедитесь, что эти приложения удалены."
-        review = [f for f in selected if f.registry.get("review_required")]
+            description += f"\n\nВетки HKLM\\SOFTWARE: {len(software)}. Будут удалены и их вложенные настройки — всего ключей: {sum(f.registry.get('key_count', 1) for f in software)}."
+        review = [f for f in selected if f.needs_review]
         if review:
-            description += "\n\nДля записей из ручной проверки SCleaner не смог установить, удалено ли приложение. Подтвердите это сами; не удаляйте настройки программ, которыми пользуетесь."
+            description += "\n\nДля отмеченных ниже объектов SCleaner не может доказать, что программа удалена. Подтвердите это сами; не удаляйте данные программ, которыми пользуетесь."
         if not self.confirm("Очистить выбранные объекты?", description, "Начать очистку", review):
             return
         settings = dict(self.settings)
-        confirmed_registry_ids = frozenset(f.id for f in review)
-        self.launch(lambda cancel, progress: self.engine.clean(selected, settings, cancel, progress, confirmed_registry_ids=confirmed_registry_ids), lambda result: self.clean_done(kind, result), "Очистка выбранного")
+        confirmed = frozenset(f.id for f in review)
+        self.launch(lambda cancel, progress: self.engine.clean(selected, settings, cancel, progress, confirmed_registry_ids=confirmed), lambda result: self.clean_done(kind, result), "Очистка выбранного")
 
     def clean_done(self, kind, result):
         self.results[kind] = ScanResult()
@@ -692,27 +622,28 @@ class MainWindow(QMainWindow):
         summary.setText(f"Удалено: {result.removed} · пропущено: {result.skipped} · освобождено: {size_text(result.freed)}")
         if kind == "clean":
             self.metric_values[0][0].setText("—")
-            self.metric_values[0][1].setText("Обновите сканирование после очистки")
+            self.metric_values[0][1].setText("Нужно новое сканирование")
         self.refresh_history()
         self.message("Очистка остановлена" if result.cancelled else "Очистка завершена",
-            f"Освобождено: {size_text(result.freed)}\nУдалено объектов: {result.removed}\nПропущено: {result.skipped}\n\nПодробности сохранены в истории. Необработанные и пропущенные объекты можно проверить повторным сканированием.")
+            f"Освобождено: {size_text(result.freed)}\nУдалено объектов: {result.removed}\nПропущено: {result.skipped}\n\nПодробности сохранены в истории. Пропущенные объекты можно проверить повторным сканированием.")
 
     def confirm(self, title, description, action, review_items=()):
         dialog = QDialog(self)
         dialog.setWindowTitle(title)
-        dialog.setMinimumWidth(530)
+        dialog.setMinimumWidth(460)
         layout = QVBoxLayout(dialog)
-        layout.setContentsMargins(28, 25, 28, 25)
-        layout.setSpacing(20)
+        layout.setContentsMargins(22, 20, 22, 20)
+        layout.setSpacing(14)
         layout.addWidget(label(title, "section", True))
         layout.addWidget(label(description, "muted", True))
         if review_items:
             listing = QListWidget()
-            listing.setMaximumHeight(140)
+            listing.setMaximumHeight(150)
             listing.setMinimumHeight(70)
-            listing.addItems([f"{f.label} · {f.registry.get('view')} бит\n{f.path}" for f in review_items])
+            listing.addItems([f"{f.label} · {f.registry.get('view')} бит\n{f.path}" if f.kind == "registry"
+                              else f"{f.label} · {size_text(f.size)}\n{f.path}" for f in review_items])
             layout.addWidget(listing)
-            acknowledgement = QCheckBox("Я подтверждаю, что эти приложения удалены")
+            acknowledgement = QCheckBox("Я подтверждаю, что эти программы удалены, а их данные не нужны")
             acknowledgement.setObjectName("registryAcknowledgement")
             layout.addWidget(acknowledgement)
         buttons = QHBoxLayout()
@@ -742,14 +673,13 @@ class MainWindow(QMainWindow):
     def text_dialog(self, title, content):
         dialog = QDialog(self)
         dialog.setWindowTitle(title)
-        dialog.resize(840, 540)
+        dialog.resize(560, 520)
         layout = QVBoxLayout(dialog)
-        layout.setContentsMargins(22, 22, 22, 22)
+        layout.setContentsMargins(18, 18, 18, 18)
         layout.addWidget(label(title, "section"))
         text = QTextEdit()
         text.setReadOnly(True)
         text.setPlainText(content)
-        text.setStyleSheet("background: #171b27; border: 1px solid #343b4e; border-radius: 8px; padding: 12px;")
         layout.addWidget(text)
         layout.addWidget(button("Закрыть", dialog.accept))
         dialog.exec()
@@ -776,10 +706,10 @@ class MainWindow(QMainWindow):
         for record in records:
             try:
                 date = datetime.fromisoformat(record["date"]).astimezone().strftime("%d.%m.%Y  %H:%M")
-            except (ValueError, KeyError):
+            except (ValueError, KeyError, TypeError):
                 date = "Дата неизвестна"
-            status = {"running": "Прервана / не завершена", "failed": "Ошибка", "cancelled": "Остановлена", "complete": "Завершена"}.get(record.get("status"), "Неизвестно")
-            self.history_list.addItem(f"{date}    ·    {status}\nОсвобождено {size_text(record.get('freed', 0))}    ·    удалено {record.get('removed', 0)}    ·    пропущено {record.get('skipped', 0)}")
+            status = {"running": "Прервана", "failed": "Ошибка", "cancelled": "Остановлена", "complete": "Завершена"}.get(record.get("status"), "Неизвестно")
+            self.history_list.addItem(f"{date}  ·  {status}\nОсвобождено {size_text(record.get('freed', 0))}  ·  удалено {record.get('removed', 0)}  ·  пропущено {record.get('skipped', 0)}")
         if not records:
             self.history_list.addItem("История пока пуста. Здесь появятся результаты вашей первой очистки.")
         self.metric_values[1][0].setText(size_text(sum(r.get("freed", 0) for r in records)))
@@ -787,8 +717,8 @@ class MainWindow(QMainWindow):
             try:
                 date = datetime.fromisoformat(records[0]["date"]).astimezone()
                 self.metric_values[2][0].setText(date.strftime("%d.%m.%Y"))
-                self.metric_values[2][1].setText("Последняя операция в " + date.strftime("%H:%M"))
-            except (KeyError, ValueError):
+                self.metric_values[2][1].setText("в " + date.strftime("%H:%M"))
+            except (KeyError, ValueError, TypeError):
                 pass
 
     def history_details(self, item):
@@ -811,7 +741,7 @@ class MainWindow(QMainWindow):
                 try:
                     data = json.loads(Path(path).read_text(encoding="utf-8"))
                     backups.append((f"{data.get('label', 'Запись')} · {record.get('date', '')[:16]} · {data['hive']} · {data.get('view', '?')} бит", path))
-                except (OSError, ValueError, KeyError):
+                except (OSError, ValueError, KeyError, TypeError):
                     continue
         if not backups:
             self.message("Нет резервных копий", "Копии появляются после удаления записей реестра через SCleaner.")
@@ -838,6 +768,7 @@ class MainWindow(QMainWindow):
     def apply_accent(self, color):
         self.setStyleSheet(stylesheet(color))
         self.setWindowIcon(icon("spark", color, 64))
+        soft = "#b6a8ff" if color == DEFAULT_ACCENT else color
         self.disk_ring.accent = "#a497ff" if color == DEFAULT_ACCENT else color
         self.disk_ring.update()
         self.accent_value.setText(color.upper())
@@ -845,12 +776,13 @@ class MainWindow(QMainWindow):
             glyph = widget.property("accentGlyph")
             if glyph:
                 size = widget.property("accentSize")
-                widget.setPixmap(icon(glyph, "#b6a8ff" if color == DEFAULT_ACCENT else color, size).pixmap(size, size))
-        for widget in self.findChildren(QPushButton):
-            glyph = widget.property("glyph")
-            if glyph:
+                widget.setPixmap(icon(glyph, soft, size).pixmap(size, size))
+        for widget in self.findChildren(QAbstractButton):
+            if widget.property("tabGlyph"):
+                widget.setIcon(tab_icon(widget.property("tabGlyph"), soft))
+            elif widget.property("glyph"):
                 foreground = accent_foreground(color) if widget.objectName() == "primary" else ("#b8afd7" if color == DEFAULT_ACCENT else color)
-                widget.setIcon(icon(glyph, foreground, 18))
+                widget.setIcon(icon(widget.property("glyph"), foreground, 18))
 
     def open_accent_dialog(self):
         if self.accent_dialog is not None:
@@ -902,6 +834,7 @@ class MainWindow(QMainWindow):
 def main():
     parser = argparse.ArgumentParser(description="SCleaner for Windows")
     parser.add_argument("--screenshot", type=Path, help="Save a screenshot and exit without scanning or cleaning")
+    parser.add_argument("--page", type=int, default=0, help=argparse.SUPPRESS)
     parser.add_argument("--data-dir", type=Path, help="Override application data directory")
     parser.add_argument("--license-test-config", type=Path, help="Explicitly enable test licensing using a public configuration file")
     parser.add_argument("--elevated", action="store_true", help=argparse.SUPPRESS)
@@ -930,6 +863,9 @@ def main():
     if not args.screenshot:
         try:
             storage.root.mkdir(parents=True, exist_ok=True)
+            # The data folder belongs to the unelevated user; refuse a planted junction before writing to it.
+            if has_link_ancestor(storage.root, stop=storage.root):
+                raise OSError("папка данных является ссылкой или точкой подключения")
         except OSError as error:
             QMessageBox.critical(None, "SCleaner", f"Не удалось открыть папку данных: {error}")
             return 1
@@ -946,6 +882,8 @@ def main():
     window = MainWindow(storage=storage, license_config=license_config)
     window.show()
     if args.screenshot:
+        window.select_page(max(0, min(args.page, SETTINGS_PAGE)))
+
         def capture():
             args.screenshot.parent.mkdir(parents=True, exist_ok=True)
             if not window.grab().save(str(args.screenshot)):

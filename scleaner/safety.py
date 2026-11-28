@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from functools import lru_cache
 import os
 from pathlib import Path
 import stat
@@ -9,19 +10,26 @@ def absolute(path: Path | str) -> Path:
     return Path(os.path.abspath(path))
 
 
+def is_reparse(info: os.stat_result) -> bool:
+    return stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_file_attributes", 0) & 0x400)
+
+
 def is_link(path: Path) -> bool:
     try:
-        info = path.lstat()
-        return stat.S_ISLNK(info.st_mode) or bool(
-            getattr(info, "st_file_attributes", 0) & 0x400
-        )
+        return is_reparse(path.lstat())
     except OSError:
         return True
 
 
-def has_link_ancestor(path: Path) -> bool:
+def has_link_ancestor(path: Path, stop: Path | None = None) -> bool:
     # Junctions, mount points and symlinks are never traversed, even above a target.
-    return any(is_link(parent) for parent in (path, *path.parents))
+    # `stop` limits the check to `path` and its ancestors up to and including `stop`.
+    for parent in (path, *path.parents):
+        if is_link(parent):
+            return True
+        if stop is not None and parent == stop:
+            return False
+    return False
 
 
 def within(path: Path, root: Path, *, allow_root: bool = False) -> bool:
@@ -42,8 +50,8 @@ def fingerprint(path: Path) -> tuple[int, int, int, int]:
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
 
 
-def delete_file(path: Path, root: Path, stamp) -> None:
-    """Delete one scanned regular file through a single handle.
+def delete_file(path: Path, root: Path, stamp, *, directory: bool = False) -> None:
+    """Delete one scanned regular file (or, with `directory`, one empty folder) through a single handle.
 
     Path checks alone race with a junction swapped into a parent folder
     (users can write to Windows\\Temp), so identity and the real location are
@@ -84,7 +92,7 @@ def delete_file(path: Path, root: Path, stamp) -> None:
     try:
         real_root = final_path(root_handle)
         # DELETE | FILE_READ_ATTRIBUTES; never follow a reparse point at the file itself.
-        handle = open_handle(path, 0x10000 | 0x80, 0x1 | 0x2 | 0x4, open_reparse_point)
+        handle = open_handle(path, 0x10000 | 0x80, 0x1 | 0x2 | 0x4, open_reparse_point | (backup_semantics if directory else 0))
         try:
             descriptor = msvcrt.open_osfhandle(handle, os.O_RDONLY)
         except OSError:
@@ -92,10 +100,13 @@ def delete_file(path: Path, root: Path, stamp) -> None:
             raise
         try:
             info = os.fstat(descriptor)
-            if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
-                    or getattr(info, "st_file_attributes", 0) & (0x400 | 0x10)):
+            attributes = getattr(info, "st_file_attributes", 0)
+            if directory:
+                if not stat.S_ISDIR(info.st_mode) or attributes & 0x400:
+                    raise ValueError("Это не обычная папка")
+            elif not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or attributes & (0x400 | 0x10):
                 raise ValueError("Это не обычный файл")
-            if stamp is None or (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns) != tuple(stamp):
+            if not directory and (stamp is None or (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns) != tuple(stamp)):
                 raise ValueError("Объект изменился после сканирования")
             if not within(final_path(handle), real_root):
                 raise ValueError("Файл находится вне разрешённой папки")
@@ -117,8 +128,34 @@ def windows_directory() -> Path:
     return Path(buffer.value)
 
 
-def excluded(path: Path, exclusions: list[str]) -> bool:
-    return any(within(path, Path(entry), allow_root=True) for entry in exclusions)
+def known_folder(guid: str) -> Path | None:
+    """A shell folder resolved by Windows, not by user-editable environment variables."""
+    import ctypes
+    from ctypes import wintypes
+    import uuid
+    shell, ole = ctypes.WinDLL("shell32"), ctypes.WinDLL("ole32")
+    shell.SHGetKnownFolderPath.argtypes = [ctypes.c_void_p, wintypes.DWORD, wintypes.HANDLE, ctypes.POINTER(ctypes.c_wchar_p)]
+    shell.SHGetKnownFolderPath.restype = ctypes.c_long
+    ole.CoTaskMemFree.argtypes = [ctypes.c_void_p]
+    raw = (ctypes.c_ubyte * 16).from_buffer_copy(uuid.UUID(guid).bytes_le)
+    result = ctypes.c_wchar_p()
+    try:
+        if shell.SHGetKnownFolderPath(ctypes.byref(raw), 0, None, ctypes.byref(result)) != 0 or not result.value:
+            return None
+        return absolute(result.value)
+    finally:
+        ole.CoTaskMemFree(result)
+
+
+@lru_cache(maxsize=512)
+def _normalized(entry: str) -> str:
+    return os.path.normcase(os.path.abspath(entry)).rstrip("\\/")
+
+
+def excluded(path: Path | str, exclusions: list[str]) -> bool:
+    # String prefixes: this runs once per scanned file.
+    text = os.path.normcase(os.path.abspath(path))
+    return any(text == base or text.startswith(base + os.sep) for base in map(_normalized, exclusions))
 
 
 def running_processes() -> set[str] | None:

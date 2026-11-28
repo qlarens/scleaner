@@ -40,6 +40,11 @@ class Finding:
     selected: bool = True
     id: str = field(default_factory=lambda: uuid.uuid4().hex)
 
+    @property
+    def needs_review(self) -> bool:
+        """Never bulk-selected; cleanup requires the user's explicit confirmation."""
+        return self.kind == "tree" or bool(self.registry.get("review_required"))
+
 
 @dataclass
 class ScanResult:

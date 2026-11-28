@@ -8,6 +8,7 @@ import uuid
 
 from .catalog import DEFAULT_CATEGORIES
 from .appearance import DEFAULT_ACCENT, normalize_accent
+from .safety import has_link_ancestor, within
 
 
 def data_directory() -> Path:
@@ -40,6 +41,9 @@ class Storage:
 
     def write_json(self, path: Path, value):
         path.parent.mkdir(parents=True, exist_ok=True)
+        # The elevated app writes into a folder the unelevated user owns: never through a planted junction.
+        if within(path, self.root) and has_link_ancestor(path.parent, stop=self.root):
+            raise OSError(f"Папка данных содержит ссылку или точку подключения: {path.parent}")
         temp = path.with_suffix(f".{uuid.uuid4().hex}.tmp")
         try:
             temp.write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding="utf-8")
